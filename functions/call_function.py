@@ -1,72 +1,88 @@
+"""Translate between Gemini's tool protocol and the four local Python functions."""
+
+import sys
+
 from google.genai import types
-from collections.abc import Callable
 
-from functions.get_files_info import schema_get_files_info
-from functions.get_writing_file import schema_write_file
-from functions.get_file_content import schema_get_file_content
-from functions.run_python import schema_run_python_file
-
-from functions.get_files_info import get_files_info
 from functions.get_file_content import get_file_content
+from functions.get_files_info import get_files_info
 from functions.get_writing_file import write_file
 from functions.run_python import run_python_file
+from functions.workspace import WORKSPACE
 
 
-available_functions = types.Tool(
-    function_declarations=[
-        schema_get_files_info,
-        schema_get_file_content,
-        schema_write_file,
-        schema_run_python_file,
-    ]
-) 
-
-
-
-def call_function(
-    function_call: types.FunctionCall, verbose: bool = False
-) -> types.Content:
-    if verbose:
-        print(f"Calling function: {function_call.name}({function_call.args})")
-    
-    print(f" - Calling function: {function_call.name}")
-
-    function_name = function_call.name
-
-    if function_name not in function_map:
-        return types.Content(
-            role="tool",
-            parts=[
-                types.Part.from_function_response(
-                    name=function_name,
-                    response={"error": f"Unknown function: {function_name}"}
-                )
-            ],
-        )
-    function_to_call = function_map[function_name] 
-    args = dict(function_call.args) if function_call.args else {}
-    args["working_directory"] = "./calculator"
-
-    function_result = function_to_call(**args)
-
-    return types.Content(
-        role ="tool",
-        parts=[
-            types.Part.from_function_response(
-                name=function_name,
-                response={"result": function_result}
-            )
-        ],
+def declaration(name, description, properties, required=()):
+    return types.FunctionDeclaration(
+        name=name,
+        description=description,
+        parameters=types.Schema(
+            type=types.Type.OBJECT, properties=properties, required=list(required) or None
+        ),
     )
 
 
-
-
-function_map: dict[str, Callable[..., str]] = {
-    "get_file_content": get_file_content,
-    "get_files_info": get_files_info,
-    "write_file": write_file,
-    "run_python_file": run_python_file,
+FILE_PATH = types.Schema(type=types.Type.STRING, description="Relative file path")
+TOOLS = {
+    get_files_info: declaration(
+        "get_files_info",
+        "List file sizes and directory names.",
+        {
+            "directory": types.Schema(
+                type=types.Type.STRING, description="Relative directory, default ."
+            )
+        },
+    ),
+    get_file_content: declaration(
+        "get_file_content",
+        "Read up to 10,000 characters from a UTF-8 file.",
+        {"file_path": FILE_PATH},
+        ["file_path"],
+    ),
+    write_file: declaration(
+        "write_file",
+        "Create or replace a UTF-8 file, including any missing parent directories.",
+        {"file_path": FILE_PATH, "content": types.Schema(type=types.Type.STRING)},
+        ["file_path", "content"],
+    ),
+    run_python_file: declaration(
+        "run_python_file",
+        "Run a Python script with optional command-line arguments.",
+        {
+            "file_path": FILE_PATH,
+            "args": types.Schema(
+                type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING)
+            ),
+        },
+        ["file_path"],
+    ),
 }
 
 
+def available_functions(*, allow_write=False, allow_run=False):
+    functions = [get_files_info, get_file_content]
+    if allow_write:
+        functions.append(write_file)
+    if allow_run:
+        functions.append(run_python_file)
+    return {TOOLS[fn].name: fn for fn in functions}
+
+
+def call_function(call: types.FunctionCall, allowed: dict, verbose=False) -> types.Part:
+    """Apply the same permissions to dispatch as to the tools advertised to Gemini."""
+    name = call.name or "unknown"
+    args = dict(call.args or {})
+    if verbose:
+        # Printing raw arguments would include the entire contents of writes.
+        path = args.get("file_path", args.get("directory", "."))
+        print(f"  {name}({path!r})", file=sys.stderr)
+
+    if name not in allowed:
+        response = {"error": f"Unknown or disabled tool: {name}"}
+    else:
+        try:
+            result = allowed[name](WORKSPACE, **args)
+            response = {"result": result}
+        except TypeError:
+            response = {"error": f"Invalid arguments for {name}"}
+
+    return types.Part.from_function_response(name=name, response=response)
