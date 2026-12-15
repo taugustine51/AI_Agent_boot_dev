@@ -1,7 +1,7 @@
 [project]
 name = "ai-agent"
 version = "0.1.0"
-description = "Add your description here"
+description = "A Gemini coding agent for a small Python calculator, built as a guided Boot.dev project."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

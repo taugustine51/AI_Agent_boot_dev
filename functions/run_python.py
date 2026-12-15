@@ -1,75 +1,49 @@
 import os
 import subprocess
-from google.genai import types
+import sys
+from pathlib import Path
+
+from functions.workspace import resolve_path
+
+TIMEOUT_SECONDS = 30
 
 
 def run_python_file(
-    working_directory: str, file_path: str, args: list[str] | None = None
+    working_directory: str | Path, file_path: str, args: list[str] | None = None
 ) -> str:
+    """Run a trusted Python script using the same interpreter as the agent."""
     try:
-        working_directory_abs = os.path.abspath(working_directory)
-
-        target_path = os.path.normpath(os.path.join(working_directory_abs, file_path))
-        valid_target_dir = os.path.commonpath([working_directory_abs, target_path]) == working_directory_abs
-        if not valid_target_dir:
-            return f'Error: Cannot execute "{file_path}" as it is outside the permitted working directory'
-        if not os.path.isfile(target_path):
-            return f'Error: "{file_path}" does not exist or is not a regular file'     
-        if not file_path.endswith(".py"):
+        path = resolve_path(working_directory, file_path)
+        if not path.is_file():
+            return f'Error: "{file_path}" does not exist or is not a regular file'
+        if path.suffix != ".py":
             return f'Error: "{file_path}" is not a Python file'
-        
-        command = ["python", target_path]
+        if args is not None and (
+            not isinstance(args, list) or not all(isinstance(arg, str) for arg in args)
+        ):
+            return "Error: args must be a list of strings"
 
-        if args is not None:
-            command.extend(args)
-        
-        completed_process = subprocess.run(
-            command,
+        # Keep API credentials out of the child environment. Python still has
+        # the user's normal filesystem permissions, so only run trusted code.
+        keep = ("PATH", "SYSTEMROOT", "LANG")
+        env = {key: os.environ[key] for key in keep if key in os.environ}
+        result = subprocess.run(
+            [sys.executable, "-B", str(path), *(args or [])],
+            cwd=working_directory,
+            env=env,
             capture_output=True,
             text=True,
-            timeout=30
+            timeout=TIMEOUT_SECONDS,
         )
         output = []
-
-        if completed_process.returncode != 0:
-            output.append(f"Process exited with code {completed_process.returncode}")
-        if completed_process.stderr:
-            output.append(f"STDERR:\n{completed_process.stderr}")
-        if completed_process.stdout:
-            output.append(f"STDOUT:\n{completed_process.stdout}")
-        if not output:
-            return "No output produced"
-
-        return "\n".join(output)        
-
-
+        if result.returncode:
+            output.append(f"Process exited with code {result.returncode}")
+        if result.stderr:
+            output.append(f"STDERR:\n{result.stderr.rstrip()}")
+        if result.stdout:
+            output.append(f"STDOUT:\n{result.stdout.rstrip()}")
+        return "\n".join(output) or "No output produced"
     except subprocess.TimeoutExpired:
-        return "Error: Python file timed out after 30 seconds"
-    except Exception as e:
-        return f"Error: {e}"
-    
-
-
-
-
-schema_run_python_file = types.FunctionDeclaration(
-    name="run_python_file",
-    description="Executes a Python file relative to the working directory with optional command-line arguments",
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "file_path": types.Schema(
-                type=types.Type.STRING,
-                description="Path to the Python file to execute, relative to the working directory",
-            ),
-            "args": types.Schema(
-                type=types.Type.ARRAY,
-                items=types.Schema(
-                    type=types.Type.STRING,
-                ),
-                description="Optional command-line arguments to pass to the Python file",
-            ),
-        },
-        required=["file_path"],
-    ),
-)
+        return f"Error: Python file timed out after {TIMEOUT_SECONDS} seconds"
+    except (OSError, ValueError) as exc:
+        return f"Error: {exc}"
